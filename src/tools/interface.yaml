@@ -38,6 +38,9 @@ input:
   - name: tools.diag_log.write_snapshot()
     type: 无参
     desc: 已启用时追加一行资源快照（线程数；Windows 另含 GDI / USER 对象数、工作集与提交内存 MB；其它平台为峰值 RSS）；主窗每 30 s 调用一次
+  - name: tools.diag_log.start_ui_watchdog(*, stall_s=5.0, poll_s=1.0, repeat_s=30.0) / ui_heartbeat() / stop_ui_watchdog()
+    type: "stall_s / poll_s / repeat_s: float 秒"
+    desc: 界面卡死看门狗：界面线程定时调用 ui_heartbeat()；超过 stall_s 无心跳即写卡死报告；主窗启动时开启、每 1 s 发心跳、关闭时停止。start_ui_watchdog 仅在已启用诊断且未在运行时启动，返回是否启动
   - name: tools.shell_config.ShellSettings
     type: "dataclass（可变）；字段与默认：… compact_mode=False, hud_x=-1, hud_y=-1, hud_opacity=0.88, … auto_cast_enabled=False, cast_count_lo=4, cast_count_hi=6, …"
     desc: 壳配置；字段即设置文件 JSON 的全部键（秒 / 百分点 / 像素）
@@ -138,6 +141,7 @@ contract:
   - 页面可见性：MONITOR 仅在自动拉线页在屏上时刷新，切入该页时补刷一次；主控光标预览仅在主控在屏上（完整态主控页）时转位图；自动起勾实时波形仅在该页在屏上时取音频刷新；紧凑 HUD 只在变化时重设样式表
   - 权限栏探测（current_status，Windows 含截屏探测）在后台线程执行，结果回 UI 线程刷新标签；探测未结束时不重复发起；探测异常时保留原标签
   - 诊断：冻结运行或 ALBN_DIAG=1 时，崩溃堆栈、未捕获异常与每 30 s 资源快照追加写入 data_root()/diag.log（只追加，写入失败静默，不影响主流程）；开发与测试默认不启用
+  - 界面卡死看门狗（仅诊断启用时）：界面超过 5 s 无心跳，写「界面无响应 Ns」行（含资源快照）与各线程带名调用栈；同一次卡顿每 30 s 最多再报一次；恢复时写「界面恢复 · 卡顿约 Ns」。另以 faulthandler 超时转储兜底（「Timeout」段），界面线程在 C 调用中占住 GIL 时仍能记录卡住位置
 depends:
   - src/autofish
   - src/autofish/events
@@ -190,4 +194,5 @@ tests:
   - 自动拉线页不在屏上时 _refresh_monitor 不刷新 MONITOR；切到该页后补刷一次
   - 后台线程连续投递 50 帧 / 50 个位置，UI 只收到最新一条
   - 权限探测在非主线程执行，结果刷新「截屏」标签；探测抛异常时标签保持不变且可再次刷新
+  - 看门狗：未启用诊断不启动；无心跳超过 stall_s 时日志含「界面无响应」、各线程栈（主线程指向卡住的函数）与 faulthandler「Timeout」段，恢复心跳后写「界面恢复」，同一次卡顿只报一次；持续心跳时不写任何卡死记录
   - diag_log：ALBN_DIAG=0 不写文件；启用后写启动行与快照行（含 threads=）；sys.excepthook 与 threading.excepthook 追加堆栈并转交原钩子；重复 install 无副作用；写入失败不抛异常

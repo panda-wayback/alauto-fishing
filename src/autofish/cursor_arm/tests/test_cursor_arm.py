@@ -213,6 +213,7 @@ def _install_fake_win32(monkeypatch, handlers):
 
     monkeypatch.setattr(ctypes, "WinDLL", fake_windll, raising=False)
     monkeypatch.setattr(grab_mod, "_WIN_API", None)
+    monkeypatch.setattr(grab_mod, "_WIN_CACHE", None)
     return calls, functions
 
 
@@ -239,37 +240,85 @@ def _win_ok_handlers():
     }
 
 
-def test_grab_windows_returns_rgba_and_releases_all_handles(monkeypatch):
+def _names(calls):
+    return [c[0] for c in calls]
+
+
+def test_grab_windows_returns_rgba(monkeypatch):
     from autofish.cursor_arm import grab as grab_mod
 
     calls, _ = _install_fake_win32(monkeypatch, _win_ok_handlers())
     out = grab_mod._grab_windows()
+    grab_mod._release_win_cache()
     assert out is not None and out.shape == (64, 64, 4)
     assert tuple(out[0, 0]) == (255, 0, 0, 255)  # BGRA → RGBA
-    names = [c[0] for c in calls]
-    # 位图与 DC 都被释放，旧对象被选回，且 DC 被归还
-    assert ("DeleteObject", (702,)) in calls
-    assert ("DeleteDC", (701,)) in calls
-    assert ("SelectObject", (701, 703)) in calls
-    assert ("ReleaseDC", (None, 555)) in calls
     # 不再调用 GetIconInfo：它会白白创建两张位图
-    assert "GetIconInfo" not in names
+    assert "GetIconInfo" not in _names(calls)
 
 
-def test_grab_windows_releases_handles_when_drawing_fails(monkeypatch):
+def test_grab_windows_reuses_gdi_objects_across_calls(monkeypatch):
+    """回归：每次抓取不新增 GDI 对象（DC / 位图只建一次）。"""
+    from autofish.cursor_arm import grab as grab_mod
+
+    calls, _ = _install_fake_win32(monkeypatch, _win_ok_handlers())
+    for _ in range(50):
+        assert grab_mod._grab_windows() is not None
+    names = _names(calls)
+    assert names.count("CreateCompatibleDC") == 1
+    assert names.count("CreateCompatibleBitmap") == 1
+    assert names.count("GetDC") == 1
+    assert names.count("DeleteDC") == 0
+    assert names.count("DeleteObject") == 0
+    assert names.count("GetDIBits") == 50
+    grab_mod._release_win_cache()
+
+
+def test_grab_windows_failed_draw_keeps_cache_and_recovers(monkeypatch):
     from autofish.cursor_arm import grab as grab_mod
 
     handlers = _win_ok_handlers()
+    state = {"fail": True}
 
-    def boom(*_args):
-        raise OSError("draw failed")
+    def draw(*_args):
+        if state["fail"]:
+            raise OSError("draw failed")
+        return 1
 
-    handlers["DrawIconEx"] = boom
+    handlers["DrawIconEx"] = draw
     calls, _ = _install_fake_win32(monkeypatch, handlers)
     assert grab_mod._grab_windows() is None
-    assert ("DeleteObject", (702,)) in calls
+    assert grab_mod._grab_windows() is None
+    state["fail"] = False
+    assert grab_mod._grab_windows() is not None
+    names = _names(calls)
+    # 失败不会新建对象，也不会删掉缓存对象
+    assert names.count("CreateCompatibleDC") == 1
+    assert names.count("DeleteDC") == 0
+    grab_mod._release_win_cache()
+
+
+def test_grab_windows_cache_creation_failure_cleans_up(monkeypatch):
+    from autofish.cursor_arm import grab as grab_mod
+
+    handlers = _win_ok_handlers()
+    handlers["CreateCompatibleBitmap"] = lambda dc, w, h: 0  # 位图失败
+    calls, _ = _install_fake_win32(monkeypatch, handlers)
+    assert grab_mod._grab_windows() is None
+    names = _names(calls)
+    # 已建的内存 DC 必须删掉，且每个 GetDC 都配 ReleaseDC
     assert ("DeleteDC", (701,)) in calls
-    assert ("ReleaseDC", (None, 555)) in calls
+    assert names.count("GetDC") == names.count("ReleaseDC") == 1
+    assert grab_mod._WIN_CACHE is None
+
+
+def test_grab_windows_no_cursor_creates_nothing(monkeypatch):
+    from autofish.cursor_arm import grab as grab_mod
+
+    handlers = _win_ok_handlers()
+    handlers["GetCursorInfo"] = lambda ptr: (setattr(ptr.contents, "hCursor", 0), 1)[1]
+    calls, _ = _install_fake_win32(monkeypatch, handlers)
+    assert grab_mod._grab_windows() is None
+    assert "CreateCompatibleDC" not in _names(calls)
 
 
 def test_grab_windows_declares_handle_types(monkeypatch):

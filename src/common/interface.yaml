@@ -146,7 +146,7 @@ contract:
   - data_root() / user_state_root() 首次调用后在进程内缓存结果，环境变化后需调用其 cache_clear() 才重算
   - Path.home() 取自环境变量（POSIX 为 HOME，Windows 为 USERPROFILE）
   - current_status() 只查询不弹窗、不打开设置页、不改系统状态
-  - "current_status()：macOS screen_ok / input_ok 为屏幕录制 / 辅助功能授权结果，is_admin=None；Windows screen_ok 为主屏内小区域截屏结果（有主屏时不截虚拟桌面左上角，单次探测内失败再试一次）；曾经探测成功后，须连续失败满 3 次才改为截屏异常（弱机瞬时 BitBlt 不误报），从未成功则一次失败即异常；input_ok 恒 True，is_admin 为是否管理员；其它平台三者均为 None"
+  - "current_status()：macOS screen_ok / input_ok 为屏幕录制 / 辅助功能授权结果，is_admin=None；Windows screen_ok 为主屏内小区域截屏结果（有主屏时不截虚拟桌面左上角，单次探测内失败再试一次）；曾经探测成功后，须连续失败满 3 次才改为截屏异常（弱机瞬时 BitBlt 不误报），从未成功则一次失败即异常；input_ok 恒 True，is_admin 为是否管理员；其它平台三者均为 None；Windows 截屏探测复用一个 mss 会话（带锁），出错时关闭并重建"
   - 系统查询失败（依赖库缺失、API 异常）时 current_status() 不抛，按未授权 / 不可用处理
   - request_* / reset_macos_tcc / restart_as_admin 不向调用方抛异常
   - reset_macos_tcc 非 macOS 时不执行任何系统命令，仅返回提示句
@@ -222,5 +222,6 @@ tests:
   - 损坏的 license.json 视为未授权
   - data_root 下旧版 license.json 被迁入 user_state_root 并删除
   - 旧版仅日期字段的 license 可读取；LicenseInfo.is_valid 在 expire_at 时刻起为 False
+  - Windows 连续探测只建一个 mss 会话；会话出错时关闭旧会话并重试一次
   # integration
   - 子 Module common.pubsub 可经 common 包导入并工作

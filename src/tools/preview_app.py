@@ -300,6 +300,11 @@ class PreviewApp(QMainWindow):
         self._diag_timer.timeout.connect(diag_log.write_snapshot)
         self._diag_timer.start(30_000)
         diag_log.write_snapshot()
+        # 界面心跳：看门狗超过 5 s 收不到即把各线程堆栈写入 diag.log
+        self._heartbeat_timer = QTimer(self)
+        self._heartbeat_timer.timeout.connect(diag_log.ui_heartbeat)
+        self._heartbeat_timer.start(1000)
+        diag_log.start_ui_watchdog()
         self._apply_cast_hotkeys_from_settings()
         self._cast_hotkeys.start()
         QTimer.singleShot(0, self._apply_no_minimize)
@@ -2497,6 +2502,8 @@ class PreviewApp(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._diag_timer.stop()
+        self._heartbeat_timer.stop()
+        diag_log.stop_ui_watchdog()
         self._cast_hotkeys.stop()
         self._cast_right_click.stop()
         self._stop_cursor_arm()

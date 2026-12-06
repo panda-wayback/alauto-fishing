@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from contextlib import nullcontext
 from io import BytesIO
 from types import SimpleNamespace
@@ -161,7 +162,60 @@ def _win_api() -> SimpleNamespace:
     return _WIN_API
 
 
+# 进程内只建一次的内存 DC 与位图；之后每次抓取不再新增任何 GDI 对象。
+_WIN_CACHE: SimpleNamespace | None = None
+_WIN_LOCK = threading.Lock()
+
+
+def _create_win_cache(api: SimpleNamespace) -> SimpleNamespace | None:
+    """建内存 DC 并选入 64×64 位图；任一步失败则清理已建对象并返回 None。"""
+    side = _WIN_SIDE
+    hdc = api.GetDC(None)
+    if not hdc:
+        return None
+    mem = None
+    bmp = None
+    try:
+        mem = api.CreateCompatibleDC(hdc)
+        bmp = api.CreateCompatibleBitmap(hdc, side, side)
+        if not mem or not bmp:
+            raise OSError("CreateCompatibleDC / CreateCompatibleBitmap 失败")
+        if not api.SelectObject(mem, bmp):
+            raise OSError("SelectObject 失败")
+    except Exception:
+        # 先删 DC 再删位图：位图此时未被任何 DC 选中
+        if mem:
+            api.DeleteDC(mem)
+        if bmp:
+            api.DeleteObject(bmp)
+        return None
+    finally:
+        api.ReleaseDC(None, hdc)
+    return SimpleNamespace(mem=mem, bmp=bmp)
+
+
+def _win_cache(api: SimpleNamespace) -> SimpleNamespace | None:
+    global _WIN_CACHE
+    if _WIN_CACHE is None:
+        _WIN_CACHE = _create_win_cache(api)
+    return _WIN_CACHE
+
+
+def _release_win_cache() -> None:
+    """释放缓存的 DC 与位图（测试与进程退出前使用）。"""
+    global _WIN_CACHE
+    cache, _WIN_CACHE = _WIN_CACHE, None
+    if cache is None or _WIN_API is None:
+        return
+    _WIN_API.DeleteDC(cache.mem)
+    _WIN_API.DeleteObject(cache.bmp)
+
+
 def _grab_windows() -> np.ndarray | None:
+    """在缓存的内存 DC 里画系统光标并读回像素。
+
+    每次调用不创建、不删除 GDI 对象；失败只丢这一帧，缓存保留。
+    """
     import ctypes
 
     try:
@@ -175,53 +229,39 @@ def _grab_windows() -> np.ndarray | None:
         return None
 
     side = _WIN_SIDE
-    hdc = api.GetDC(None)
-    if not hdc:
-        return None
-    hdc_mem = None
-    hbmp = None
-    old = None
-    try:
-        hdc_mem = api.CreateCompatibleDC(hdc)
-        hbmp = api.CreateCompatibleBitmap(hdc, side, side)
-        old = api.SelectObject(hdc_mem, hbmp)
-        # 白底再画光标，便于看清
-        rect = api.RECT(0, 0, side, side)
-        api.FillRect(hdc_mem, ctypes.pointer(rect), api.GetStockObject(0))  # WHITE_BRUSH
-        api.DrawIconEx(hdc_mem, 0, 0, ci.hCursor, side, side, 0, None, 0x0003)  # DI_NORMAL
+    with _WIN_LOCK:
+        cache = _win_cache(api)
+        if cache is None:
+            return None
+        try:
+            # 白底再画光标，便于看清
+            rect = api.RECT(0, 0, side, side)
+            api.FillRect(cache.mem, ctypes.pointer(rect), api.GetStockObject(0))  # WHITE_BRUSH
+            api.DrawIconEx(cache.mem, 0, 0, ci.hCursor, side, side, 0, None, 0x0003)  # DI_NORMAL
 
-        bmi = api.BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(api.BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = side
-        bmi.bmiHeader.biHeight = -side  # top-down
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = 0
-        buf = (ctypes.c_ubyte * (side * side * 4))()
-        api.GetDIBits(
-            hdc_mem,
-            hbmp,
-            0,
-            side,
-            ctypes.cast(buf, ctypes.c_void_p),
-            ctypes.pointer(bmi),
-            0,
-        )
-        bgra = np.frombuffer(bytes(buf), dtype=np.uint8).reshape(side, side, 4)
-        rgba = np.empty_like(bgra)
-        rgba[..., 0] = bgra[..., 2]
-        rgba[..., 1] = bgra[..., 1]
-        rgba[..., 2] = bgra[..., 0]
-        rgba[..., 3] = bgra[..., 3]
-        return np.ascontiguousarray(rgba)
-    except Exception:
-        return None
-    finally:
-        # 无论中途成败，都按相反顺序释放：先把旧位图选回，再删位图与 DC
-        if hdc_mem is not None and old is not None:
-            api.SelectObject(hdc_mem, old)
-        if hbmp:
-            api.DeleteObject(hbmp)
-        if hdc_mem:
-            api.DeleteDC(hdc_mem)
-        api.ReleaseDC(None, hdc)
+            bmi = api.BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(api.BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = side
+            bmi.bmiHeader.biHeight = -side  # top-down
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            buf = (ctypes.c_ubyte * (side * side * 4))()
+            api.GetDIBits(
+                cache.mem,
+                cache.bmp,
+                0,
+                side,
+                ctypes.cast(buf, ctypes.c_void_p),
+                ctypes.pointer(bmi),
+                0,
+            )
+            bgra = np.frombuffer(bytes(buf), dtype=np.uint8).reshape(side, side, 4)
+        except Exception:
+            return None
+    rgba = np.empty_like(bgra)
+    rgba[..., 0] = bgra[..., 2]
+    rgba[..., 1] = bgra[..., 1]
+    rgba[..., 2] = bgra[..., 0]
+    rgba[..., 3] = bgra[..., 3]
+    return np.ascontiguousarray(rgba)

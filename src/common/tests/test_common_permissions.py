@@ -352,3 +352,55 @@ def test_restart_as_admin_failure_returns_false(monkeypatch, rc, raises):
     monkeypatch.setattr(sys, "argv", ["app.py"])
     _fake_windll(monkeypatch, admin=False, shell_rc=rc, shell_raises=raises)
     assert perms.restart_as_admin() is False
+
+
+def test_windows_probe_reuses_one_mss_session(monkeypatch, runs):
+    """回归：连续探测只建一个 mss 会话（每次新建会反复申请 GDI 对象）。"""
+    monkeypatch.setattr(sys, "platform", "win32")
+    _fake_windll(monkeypatch, admin=True)
+    created: list = []
+
+    class Sct:
+        monitors = [{"left": 0, "top": 0, "width": 800, "height": 600}]
+
+        def __init__(self):
+            created.append(self)
+
+        def grab(self, box):
+            return SimpleNamespace(width=box["width"])
+
+        def close(self):
+            pass
+
+    _module(monkeypatch, "mss", mss=Sct)
+    for _ in range(10):
+        assert perms._probe_screen_grab_raw() is True
+    assert len(created) == 1
+
+
+def test_windows_probe_drops_and_closes_session_on_error(monkeypatch, runs):
+    """出错时关闭旧会话并用新会话重试，不留下坏会话。"""
+    monkeypatch.setattr(sys, "platform", "win32")
+    _fake_windll(monkeypatch, admin=True)
+    created: list = []
+    closed: list = []
+
+    class Sct:
+        monitors = [{"left": 0, "top": 0, "width": 800, "height": 600}]
+
+        def __init__(self):
+            created.append(self)
+            self.broken = len(created) == 1
+
+        def grab(self, box):
+            if self.broken:
+                raise RuntimeError("stale handle")
+            return SimpleNamespace(width=box["width"])
+
+        def close(self):
+            closed.append(self)
+
+    _module(monkeypatch, "mss", mss=Sct)
+    assert perms._probe_screen_grab_raw() is True
+    assert len(created) == 2
+    assert closed == [created[0]]

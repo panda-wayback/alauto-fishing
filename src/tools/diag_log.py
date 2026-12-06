@@ -1,4 +1,4 @@
-"""运行诊断日志：未捕获异常、原生崩溃堆栈、周期资源快照 → data_root()/diag.log。
+"""运行诊断日志：未捕获异常、原生崩溃堆栈、周期资源快照、界面卡死堆栈 → data_root()/diag.log。
 
 默认只在冻结运行（打包 exe / .app）或设置 ALBN_DIAG=1 时启用，开发与测试不改全局钩子。
 """
@@ -156,7 +156,7 @@ def _posix_stats() -> str:
         return ""
 
 
-def snapshot_text() -> str:
+def _stats_text() -> str:
     parts = [f"threads={threading.active_count()}"]
     try:
         if sys.platform == "win32":
@@ -165,7 +165,11 @@ def snapshot_text() -> str:
             parts.append(_posix_stats())
     except Exception as exc:  # noqa: BLE001
         parts.append(f"stats_error={exc!r}")
-    return f"[{_stamp()}] 快照 " + " ".join(p for p in parts if p)
+    return " ".join(p for p in parts if p)
+
+
+def snapshot_text() -> str:
+    return f"[{_stamp()}] 快照 " + _stats_text()
 
 
 def write_snapshot() -> None:
@@ -173,3 +177,91 @@ def write_snapshot() -> None:
     if not _installed:
         return
     write_line(snapshot_text())
+
+
+# ---- 界面卡死看门狗 ----
+
+_ui_beat = 0.0
+_stall_s = 5.0
+_watchdog: threading.Thread | None = None
+_watchdog_stop = threading.Event()
+
+
+def thread_stacks_text() -> str:
+    """所有线程当前的 Python 调用栈（带线程名）。"""
+    names = {t.ident: t.name for t in threading.enumerate()}
+    parts = []
+    for ident, frame in sys._current_frames().items():
+        parts.append(
+            f"--- 线程 {names.get(ident, '?')} ({ident}) ---\n"
+            + "".join(traceback.format_stack(frame))
+        )
+    return "\n".join(parts)
+
+
+def ui_heartbeat() -> None:
+    """界面线程定时调用；超过 stall_s 未调用即视为界面无响应。"""
+    global _ui_beat
+    _ui_beat = time.monotonic()
+    if _watchdog is not None and _fault_file is not None:
+        # 兜底：界面线程卡在 C 调用里且占着 GIL 时，Python 看门狗跑不起来，
+        # faulthandler 的计时线程不需要 GIL，仍能把各线程堆栈写进日志
+        try:
+            faulthandler.dump_traceback_later(
+                _stall_s, repeat=False, file=_fault_file
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def start_ui_watchdog(
+    *, stall_s: float = 5.0, poll_s: float = 1.0, repeat_s: float = 30.0
+) -> bool:
+    """已启用诊断时启动看门狗线程；返回是否启动。"""
+    global _watchdog, _stall_s
+    if not _installed or (_watchdog is not None and _watchdog.is_alive()):
+        return False
+    _stall_s = float(stall_s)
+    _watchdog_stop.clear()
+    _watchdog = threading.Thread(
+        target=_watch_loop,
+        args=(float(stall_s), float(poll_s), float(repeat_s)),
+        name="diag-ui-watchdog",
+        daemon=True,
+    )
+    ui_heartbeat()
+    _watchdog.start()
+    return True
+
+
+def stop_ui_watchdog() -> None:
+    global _watchdog
+    _watchdog_stop.set()
+    t, _watchdog = _watchdog, None
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except Exception:  # noqa: BLE001
+        pass
+    if t is not None and t is not threading.current_thread():
+        t.join(timeout=2.0)
+
+
+def _watch_loop(stall_s: float, poll_s: float, repeat_s: float) -> None:
+    stall_start: float | None = None
+    last_dump = 0.0
+    while not _watchdog_stop.wait(poll_s):
+        now = time.monotonic()
+        beat = _ui_beat
+        lag = now - beat
+        if lag >= stall_s:
+            if stall_start is None:
+                stall_start = beat
+            if last_dump < stall_start or now - last_dump >= repeat_s:
+                last_dump = now
+                write_line(
+                    f"\n[{_stamp()}] 界面无响应 {lag:.1f}s · {_stats_text()}\n"
+                    + thread_stacks_text()
+                )
+        elif stall_start is not None:
+            write_line(f"[{_stamp()}] 界面恢复 · 卡顿约 {beat - stall_start:.1f}s")
+            stall_start = None

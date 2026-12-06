@@ -53,6 +53,7 @@ output:
     desc: 门闩翻转 / 每帧成功读取时在观察者线程回调（shape 同 classify_cursor_shape）
 contract:
   - 认漂输入是系统光标位图，不是 mss 游戏画面截屏（mss 不含系统合成光标）
+  - Windows 抓取复用进程内一个内存 DC 与 64×64 位图，每次抓取不新增 GDI 对象；单次失败只丢该帧，不删除缓存对象
   - 认漂不只看三色各自占比：还要求黄 / 红 / 肚三色合计占不透明像素比例 ≥ 45%，
     排除三色占比虽都达标、但图标里还混了大片三色之外的背景 / 描边 / 涟漪等装饰色的图标
     （如可互动提示、篝火类图标）
@@ -76,3 +77,4 @@ tests:
   - 内置鱼钩模板 → see_fishing_hook True、classify=hook；漂形 classify=bobber；纯蓝 classify=other
   - grab_system_cursor 在 mock 下返回帧；失败 None
   - Watcher：enabled 后 armed/shape 随 detect；on_frame 收到 (rgb, armed, shape)；False 清空
+  - Windows 抓取连续调用 50 次只建一次 DC / 位图、不新增删除；绘制失败后缓存仍可用；建缓存失败时清理已建对象
