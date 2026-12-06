@@ -58,27 +58,27 @@ def _os_button_down(*, left: bool) -> bool | None:
             return None
 
 
+_win_key_state = None
+
+
 def _win_button_down(*, left: bool) -> bool | None:
-    """Windows：GetAsyncKeyState；不依赖「辅助功能」。"""
+    """Windows：GetAsyncKeyState；不依赖「辅助功能」。函数只声明一次，避免每帧重复加载 DLL。"""
+    global _win_key_state
     vk = 0x01 if left else 0x02
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        fn = user32.GetAsyncKeyState
-        fn.argtypes = (wintypes.INT,)
-        fn.restype = wintypes.SHORT
-        # SHORT 最高位为 1 ⇒ 当前按下（注意 restype 避免符号截断）
-        return bool(fn(vk) & 0x8000)
-    except Exception:
-        try:
+        if _win_key_state is None:
             import ctypes
+            from ctypes import wintypes
 
-            state = int(ctypes.windll.user32.GetAsyncKeyState(vk))
-            return bool(state & 0x8000)
-        except Exception:
-            return None
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            fn = user32.GetAsyncKeyState
+            fn.argtypes = (wintypes.INT,)
+            fn.restype = wintypes.SHORT
+            _win_key_state = fn
+        # SHORT 最高位为 1 ⇒ 当前按下（注意 restype 避免符号截断）
+        return bool(_win_key_state(vk) & 0x8000)
+    except Exception:
+        return None
 
 
 class MouseActuator:

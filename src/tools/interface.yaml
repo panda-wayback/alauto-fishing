@@ -29,9 +29,15 @@ input:
   - name: UI 操作：主控「浮窗」按钮 / 紧凑态「主界面」按钮
     type: "PreviewApp.btn_float 点击；紧凑态文字为「主界面」的按钮点击"
     desc: 同一主窗在完整态与紧凑态之间切换
-  - name: UI 操作：主控页底部恢复默认框 + 权限栏（macOS 屏幕录制授权、控鼠授权或以管理员重启、刷新、清理授权；Windows 只显示截屏探测状态、无测试截屏按钮；无置顶开关）/ 自动拉线页（框选 ROI、条界、策略数轴、按下间隔、恢复默认框、刷新参考图）/ 自动起勾页（设备、模板、阈值、开钓第一下区间）/ 更多页（写入打包默认）
+  - name: UI 操作：主控页底部恢复默认框 + 权限栏（macOS 屏幕录制授权、控鼠授权或以管理员重启、刷新、清理授权；Windows 只显示截屏探测状态、无测试截屏按钮；无置顶开关）/ 自动拉线页（框选 ROI、条界、策略数轴、按下间隔、恢复默认框、刷新参考图）/ 自动起勾页（设备、模板、阈值；开钓第一下区间仅开发壳）/ 自动抛竿页（次数、快捷键、满蓄；抛后等待仅开发壳）/ 回测页（仅开发壳）/ 更多页（写入打包默认）
     type: Qt 控件交互
-    desc: 调整 autofish 参数；均写入下述持久化。刷新参考图会先清旧参考图、手动黄线与程序条界锁再等漂更新。恢复默认见 load_default_shell_settings
+    desc: 调整 autofish 参数；均写入下述持久化。刷新参考图会先清旧参考图、手动黄线与程序条界锁再等漂更新。恢复默认见 load_default_shell_settings。客户端壳隐藏开钓第一下、抛后等待与回测入口，对应配置字段仍读写
+  - name: tools.diag_log.install()
+    type: 无参
+    desc: 冻结运行或 ALBN_DIAG=1 时启用诊断：faulthandler 原生崩溃堆栈、sys / threading 未捕获异常钩子，统一追加写入 common.paths.data_root()/diag.log；launch_ui 启动时调用，重复调用无副作用
+  - name: tools.diag_log.write_snapshot()
+    type: 无参
+    desc: 已启用时追加一行资源快照（线程数；Windows 另含 GDI / USER 对象数、工作集与提交内存 MB；其它平台为峰值 RSS）；主窗每 30 s 调用一次
   - name: tools.shell_config.ShellSettings
     type: "dataclass（可变）；字段与默认：… compact_mode=False, hud_x=-1, hud_y=-1, hud_opacity=0.88, … auto_cast_enabled=False, cast_count_lo=4, cast_count_hi=6, …"
     desc: 壳配置；字段即设置文件 JSON 的全部键（秒 / 百分点 / 像素）
@@ -47,9 +53,9 @@ input:
   - name: tools.shell_config.save_bundled_shell_settings(settings)
     type: "settings: ShellSettings"
     desc: 把当前玩法配置写成打包默认
-  - name: tools.shell_config.settings_path() / bundled_settings_path() / is_frozen_app()
+  - name: tools.shell_config.settings_path() / bundled_settings_path() / is_frozen_app() / is_dev_shell()
     type: 无参
-    desc: 用户设置文件路径、打包默认文件路径、是否 PyInstaller 冻结运行
+    desc: 用户设置文件路径、打包默认文件路径、是否 PyInstaller 冻结运行、是否开发壳（ALBN_DEV_SHELL 或冻结 macOS Bundle ID 以 .dev 结尾）
   - name: tools.shell_theme.global_qss() / preview_canvas_qss()
     type: 无参
     desc: 柔暗仪表全局样式表 / 预览画布（MONITOR、BAR、波形）样式
@@ -96,9 +102,12 @@ output:
   - name: tools.shell_config.save_bundled_shell_settings(settings)
     type: Path
     desc: 写入并返回 bundled_settings_path()；去掉机器相关项（compact_mode=False、hud_x/hud_y/window_x/window_y=-1、window_w/window_h=0、audio_device_name=''），其余玩法项原样写入
-  - name: tools.shell_config.settings_path() / bundled_settings_path() / is_frozen_app()
-    type: "Path / Path / bool"
-    desc: common.paths.data_root()/shell_settings.json；common.paths.assets_dir()/shell_settings.json；sys.frozen 且有 sys._MEIPASS 时 True
+  - name: tools.shell_config.settings_path() / bundled_settings_path() / is_frozen_app() / is_dev_shell()
+    type: "Path / Path / bool / bool"
+    desc: common.paths.data_root()/shell_settings.json；common.paths.assets_dir()/shell_settings.json；sys.frozen 且有 sys._MEIPASS 时 True；开发壳时 True
+  - name: tools.diag_log.install()
+    type: Path | None
+    desc: 已启用返回 data_root()/diag.log；未启用返回 None
   - name: tools.shell_theme.global_qss() / preview_canvas_qss()
     type: str
     desc: 可直接用于 QWidget.setStyleSheet 的 Qt 样式表文本
@@ -106,6 +115,7 @@ contract:
   - 一窗两态：完整态与紧凑态是同一个 PreviewApp 窗口的两种显示，不另开独立窗口；完整→紧凑就地缩小（保留左上角），紧凑→完整就地恢复先前尺寸（保留左上角）
   - 仅当启动时已是紧凑态，才把窗口放到上次紧凑拖动落点（hud_x/hud_y），且夹到某块屏幕可用区内
   - 有 ROI 时 Capture + Detect 常开；与 A/B/C 勾选无关；无 ROI 存盘时启动即在 roi_path 写入主屏居中 1/4×1/4 默认 ROI（source=default）并开监控
+  - 壳模式：is_dev_shell() 为 True 时为开发壳（显示回测页、开钓第一下、抛后等待）；否则为客户端壳（隐藏上述入口，控件仍构建但不展示，配置字段照常读写）。判定：ALBN_DEV_SHELL=1/true/yes → 开发；=0/false/no/client → 客户端；未设时冻结 macOS Bundle ID 以 .dev 结尾 → 开发，其余客户端
   - 主控页为上主卡、光标公共条、下并排次卡：B（拉线·右侧按住松开 + 大号 POS）在上；光标公共条（预览 + 鱼漂/鱼钩/其它，A 或 C 开时显示）居中；A（起勾·会话）与 C（抛竿·次数与阶段）并排在下；勾选嵌在对应卡顶；日志为独立工具窗；最下方依次为恢复默认框、权限栏（macOS 有屏幕录制授权按钮；Windows 只显示截屏探测状态、不提供测试截屏按钮；控鼠授权在 Windows 非管理员时显示「以管理员重启」；无置顶开关），启动即可直接操作，不必切到「更多」页
   - C = 自动抛竿：勾选后启工人待命；光标外形由独立 Module `src/autofish/cursor_arm` 提供（A/C 共用）；C 卡显示次数大字与抛竿阶段（关 / 待命 / 等待 / 蓄力等），外形不嵌在 C 卡；可开抛且空闲时系统右键在 cast_count_lo～hi 内抽样后 start_cast_batch(n)；任务进行中系统右键立刻 cancel（不要求认漂，拉漂中亦然）；拉漂进行中不 AIM/不蓄力；F8/F9 仅 C 开时生效；关 C 则 cancel + stop_auto_cast + 停右键（A 仍开则光标公共条继续）；外形翻转只改公共条文案/边框不写日志；蓄力时长 = cast_full_charge_s × 目标比例
   - A 与 C 的光标门闩：外形为公共状态；抛杆仅鱼漂可抛；起钩仅鱼钩可点（匹配照旧）；拉漂会话 FISHING（或 A 关且鱼漂态 FISHING 且 Act 开）时抛杆等待 wait_reel
@@ -124,6 +134,10 @@ contract:
   - 冻结运行时「更多」页不显示「写入打包默认」，save_bundled_shell_settings 拒绝写入
   - 主控页底部「恢复默认设置」在冻结运行时仍显示，框内只有按钮、没有说明小字。确认后把 load_default_shell_settings() 写入用户设置文件，并立刻反映到 A/B、阈值、策略区间、按下间隔、置顶、开钓第一下、紧凑态（关）与默认窗口尺寸（就地，不跳屏）；音频设备名按空字符串重新匹配。同时按当前主屏重算默认 ROI（source=default），清空手动条界与参考图，并继续截图。取消确认则用户设置与 ROI 都不变
   - 恢复默认不删除模板、长录音，不改授权，不改打包默认文件。策略区间非法时沿用 B 的既有失败行为（弹警告并取消勾选）。关闭窗口仍把当时几何写入用户设置
+  - 后台事件合并：后台线程送来的 Frame / Pos 只保留最新一条投递到 UI（同一时刻最多排队一条），UI 忙时不积压；行为上 UI 只看到最新帧与位置
+  - 页面可见性：MONITOR 仅在自动拉线页在屏上时刷新，切入该页时补刷一次；主控光标预览仅在主控在屏上（完整态主控页）时转位图；自动起勾实时波形仅在该页在屏上时取音频刷新；紧凑 HUD 只在变化时重设样式表
+  - 权限栏探测（current_status，Windows 含截屏探测）在后台线程执行，结果回 UI 线程刷新标签；探测未结束时不重复发起；探测异常时保留原标签
+  - 诊断：冻结运行或 ALBN_DIAG=1 时，崩溃堆栈、未捕获异常与每 30 s 资源快照追加写入 data_root()/diag.log（只追加，写入失败静默，不影响主流程）；开发与测试默认不启用
 depends:
   - src/autofish
   - src/autofish/events
@@ -151,6 +165,8 @@ tests:
   - save_shell_settings 写入 settings_path()，键恰为 ShellSettings 全部字段，可读回相同值
   - save_bundled_shell_settings 写入 bundled_settings_path() 并去掉窗口几何、紧凑态与设备名，保留玩法项
   - 冻结运行时 save_bundled_shell_settings 抛 RuntimeError 且不写文件
+  - is_dev_shell：ALBN_DEV_SHELL=1 为 True，=0 为 False；未设且非 .dev 冻结包为 False
+  - 客户端壳：回测导航按钮、开钓第一下、抛后等待不可见；开发壳（ALBN_DEV_SHELL=1）三者可见；隐藏控件仍可读写
   - load_default_shell_settings 忽略用户文件；有打包默认时采用打包默认并清空紧凑态、窗口几何与设备名；没有则返回内建缺省
   - 确认「恢复默认」后用户设置文件等于 load_default_shell_settings（B 因策略非法被取消勾选时 auto_bobber_enabled 为 false），ROI 变为当前主屏居中默认框且条界与参考图被清空，界面勾选与数轴与该设置一致
   - 取消「恢复默认」时用户设置文件与 ROI 保持原样
@@ -171,3 +187,7 @@ tests:
   - 已激活时 launch_ui 不弹激活框，用给定 roi_path 打开主窗并返回事件循环退出码
   - python -m tools.preview_app 在包已到期时以退出码 1 结束
   - CastCalibrationWindow 幕布按主屏纵横比；拖圆心 / 调俯视角与大小后「保存」写用户比例文件；源码下「写入打包默认」写 assets；换屏自适应；不截屏
+  - 自动拉线页不在屏上时 _refresh_monitor 不刷新 MONITOR；切到该页后补刷一次
+  - 后台线程连续投递 50 帧 / 50 个位置，UI 只收到最新一条
+  - 权限探测在非主线程执行，结果刷新「截屏」标签；探测抛异常时标签保持不变且可再次刷新
+  - diag_log：ALBN_DIAG=0 不写文件；启用后写启动行与快照行（含 threads=）；sys.excepthook 与 threading.excepthook 追加堆栈并转交原钩子；重复 install 无副作用；写入失败不抛异常

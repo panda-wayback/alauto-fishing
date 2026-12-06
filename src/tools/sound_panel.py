@@ -29,6 +29,7 @@ from autofish.first_click_trigger.paths import (
 )
 from autofish.first_click_trigger.trigger import FirstClickTrigger
 from tools.dual_range_axis import SingleRangeBar
+from tools.shell_config import is_dev_shell
 from tools.shell_log import PageLogPopup, append_log
 from tools.shell_theme import DANGER, SUCCESS, TEXT_MUTED
 from tools.template_combo import fill_template_combo, sync_combo_to_path
@@ -228,7 +229,9 @@ class FirstClickTriggerPanel(QWidget):
                     self._trigger.load_template(path)
                     self._set_template_label(path)
                 else:
-                    raise RuntimeError("没有模板：请到「回测」页从选区入库")
+                    if is_dev_shell():
+                        raise RuntimeError("没有模板：请到「回测」页从选区入库")
+                    raise RuntimeError("没有模板：请选用内置或已有模板")
             self._trigger.set_session_enabled(True)
             self._log("自动起勾 ON · 会话 WAIT")
         else:
@@ -356,9 +359,16 @@ class FirstClickTriggerPanel(QWidget):
         )
         self.bar_after.rangeChanged.connect(self._on_click_bars_changed)
         click_l.addWidget(self.bar_after)
+        # 客户端隐藏；控件仍建好，便于恢复默认 / 落盘与测试读写
+        click.setVisible(is_dev_shell())
+        self._grp_first_click = click
         layout.addWidget(click)
 
-        hint = QLabel("下方为最近约 20s 实时波形；橙=命中。长录音/回测 →「回测」页")
+        if is_dev_shell():
+            hint_text = "下方为最近约 20s 实时波形；橙=命中。长录音/回测 →「回测」页"
+        else:
+            hint_text = "下方为最近约 20s 实时波形；橙=命中"
+        hint = QLabel(hint_text)
         hint.setStyleSheet(f"color:{TEXT_MUTED}; font-size:11px;")
         layout.addWidget(hint)
 
@@ -649,6 +659,9 @@ class FirstClickTriggerPanel(QWidget):
     def _refresh_live_wave(self) -> None:
         t = self._trigger
         if t is None or not t.is_running():
+            return
+        # 波形页不在屏上时不取音频、不重绘（每 200ms 一次的 20 秒音频拷贝很吃内存）
+        if not self.live_wave.isVisible():
             return
         try:
             wave = t.recent_monitor_wave(20.0)

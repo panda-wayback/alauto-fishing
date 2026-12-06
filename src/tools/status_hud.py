@@ -162,6 +162,8 @@ class StatusHudPanel(QWidget):
         root.addLayout(foot)
 
         self._steady_key = "idle"
+        self._applied_phase: str | None = None
+        self._metric_colors: tuple | None = None
         self._flash_until = 0.0
         self._flash_timer = QTimer(self)
         self._flash_timer.setSingleShot(True)
@@ -247,16 +249,20 @@ class StatusHudPanel(QWidget):
         mouse_color: str | None = None,
     ) -> None:
         self.lbl_pos.setText(pos)
+        self.lbl_cast.setText(cast)
+        self.lbl_mouse.setText(mouse)
+        colors = (pos_color, cast_color, mouse_color)
+        if colors == self._metric_colors:
+            return
+        self._metric_colors = colors
         self.lbl_pos.setStyleSheet(
             f"font-size:14px; font-weight:700; color:{pos_color or TEXT_MUTED}; "
             f"background:transparent;"
         )
-        self.lbl_cast.setText(cast)
         self.lbl_cast.setStyleSheet(
             f"font-size:14px; font-weight:700; color:{cast_color or TEXT_MUTED}; "
             f"background:transparent;"
         )
-        self.lbl_mouse.setText(mouse)
         self.lbl_mouse.setStyleSheet(
             f"font-size:14px; font-weight:700; color:{mouse_color or TEXT_MUTED}; "
             f"background:transparent;"
@@ -269,6 +275,10 @@ class StatusHudPanel(QWidget):
         return "\n".join(chars) if chars else text
 
     def _apply_phase(self, key: str) -> None:
+        # 主控每 50ms 刷新一次；阶段没变就不重复 setStyleSheet（会整块重新 polish）
+        if key == self._applied_phase:
+            return
+        self._applied_phase = key
         label, color = _PHASE_STYLE.get(key, _PHASE_STYLE["idle"])
         self.lbl_phase.setText(self._vertical_label(label))
         self.lbl_phase.setToolTip(label)

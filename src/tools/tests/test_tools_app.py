@@ -1,6 +1,8 @@
 import json
 import os
 import runpy
+import threading
+import time
 import warnings
 from dataclasses import asdict
 from datetime import date, timedelta
@@ -268,6 +270,8 @@ def env(tmp_path, monkeypatch, app):
     state = tmp_path / "state"
     for d in (data, assets, state):
         d.mkdir()
+    # 默认按客户端壳测；需要开发壳时单测自行 setenv
+    monkeypatch.delenv("ALBN_DEV_SHELL", raising=False)
     monkeypatch.setattr(shell_config, "data_root", lambda: data)
     monkeypatch.setattr(shell_config, "assets_dir", lambda: assets)
     monkeypatch.setattr(lic, "user_state_root", lambda: state)
@@ -425,6 +429,35 @@ def test_cast_hotkey_batch_and_wait_persist(env):
     assert raw["auto_cast_enabled"] is True
     win._on_cast_hotkey_stop()
     assert not pipe.auto_cast.active and pipe.auto_cast.remaining == 0
+    _close(win, env)
+
+
+def _nav_btn(win, text: str) -> QPushButton:
+    return next(b for b in win._nav_btns if b.text() == text)
+
+
+def test_client_shell_hides_dev_only_ui(env):
+    win = _make(env)
+    assert win._dev_shell is False
+    # 用 isHidden：父窗未 show 时 isVisible 也会是 False
+    assert _nav_btn(win, "回测").isHidden()
+    assert win._grp_cast_wait.isHidden()
+    assert win._sound_panel._grp_first_click.isHidden()
+    # 隐藏控件仍可读写，便于恢复默认与落盘
+    win.bar_cast_wait.setRange(2.0, 5.0)
+    win.bar_delay.setRange(0.4, 0.9)
+    assert win.bar_cast_wait.range() == pytest.approx((2.0, 5.0))
+    assert win.bar_delay.range() == pytest.approx((0.4, 0.9))
+    _close(win, env)
+
+
+def test_dev_shell_shows_dev_only_ui(env, monkeypatch):
+    monkeypatch.setenv("ALBN_DEV_SHELL", "1")
+    win = _make(env)
+    assert win._dev_shell is True
+    assert not _nav_btn(win, "回测").isHidden()
+    assert not win._grp_cast_wait.isHidden()
+    assert not win._sound_panel._grp_first_click.isHidden()
     _close(win, env)
 
 
@@ -953,3 +986,94 @@ def test_restart_listen_restores_session_when_a_wanted(env, monkeypatch):
     assert panel.trigger.session_state == CastSessionState.WAIT
     assert panel.trigger.is_running()
     panel.shutdown()
+
+
+def _wait_perm_idle(win, env, timeout_s: float = 5.0) -> None:
+    deadline = time.time() + timeout_s
+    while win._perm_busy and time.time() < deadline:
+        env.app.processEvents()
+        time.sleep(0.005)
+    env.app.processEvents()
+    assert not win._perm_busy
+
+
+def test_hidden_monitor_skips_refresh_then_catches_up_on_page_switch(env):
+    win = _make(env)
+    win.show()
+    env.app.processEvents()
+    win._goto_page(0)  # 主控：MONITOR 不在屏上
+    env.app.processEvents()
+    assert not win.monitor.isVisible()
+    calls: list = []
+    win.monitor.set_rgb = lambda rgb: calls.append(rgb)
+    win.frame = np.zeros((10, 10, 3), np.uint8)
+    win._refresh_monitor()
+    assert calls == []
+    win._goto_page(1)  # 自动拉线：切入即补刷一次
+    env.app.processEvents()
+    assert win.monitor.isVisible()
+    assert len(calls) >= 1
+    _close(win, env)
+
+
+def test_bus_frame_and_pos_coalesce_to_latest(env):
+    win = _make(env)
+    seen: list = []
+    frames: list = []
+    win._on_pos_ui = lambda ev: seen.append(ev.pos)
+    win._on_frame_ui = lambda ev: frames.append(ev.frame)
+    env.app.processEvents()
+
+    def _burst() -> None:
+        for i in range(50):
+            win._on_pos_bus(SimpleNamespace(pos=float(i), frame=None))
+            win._on_frame_bus(SimpleNamespace(frame=i))
+
+    # 主线程阻塞在 join 期间不处理事件，等价于 UI 忙碌时的积压
+    t = threading.Thread(target=_burst)
+    t.start()
+    t.join()
+    env.app.processEvents()
+    assert seen == [49.0]
+    assert frames == [49]
+    _close(win, env)
+
+
+def test_permission_probe_runs_off_ui_thread(env, monkeypatch):
+    probe_threads: list = []
+
+    def _status():
+        probe_threads.append(threading.current_thread() is threading.main_thread())
+        return perms.PermissionStatus(
+            platform="win32",
+            screen_ok=False,
+            screen_label="截屏异常",
+            input_ok=True,
+            input_label="正常",
+            is_admin=True,
+        )
+
+    monkeypatch.setattr(perms, "current_status", _status)
+    win = _make(env)
+    _wait_perm_idle(win, env)
+    win._refresh_permissions()
+    _wait_perm_idle(win, env)
+    assert win.lbl_perm_screen.text() == "截屏异常"
+    assert probe_threads and probe_threads[-1] is False
+    _close(win, env)
+
+
+def test_permission_probe_failure_keeps_labels_and_unlocks(env, monkeypatch):
+    win = _make(env)
+    _wait_perm_idle(win, env)
+    before = win.lbl_perm_screen.text()
+
+    def _boom():
+        raise OSError("probe down")
+
+    monkeypatch.setattr(perms, "current_status", _boom)
+    win._refresh_permissions()
+    _wait_perm_idle(win, env)
+    assert win.lbl_perm_screen.text() == before
+    _close(win, env)
+

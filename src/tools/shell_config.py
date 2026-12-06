@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -109,6 +110,34 @@ def bundled_settings_path() -> Path:
 
 def is_frozen_app() -> bool:
     return bool(getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None))
+
+
+def is_dev_shell() -> bool:
+    """开发壳：显示回测与精细时序调参；否则为客户端壳。
+
+    判定：ALBN_DEV_SHELL=1/true/yes → 开发；冻结 macOS 且 Bundle ID 以 .dev 结尾 → 开发；
+    其余为客户端。
+    """
+    raw = (os.environ.get("ALBN_DEV_SHELL") or "").strip().lower()
+    if raw in ("1", "true", "yes", "dev"):
+        return True
+    if raw in ("0", "false", "no", "client"):
+        return False
+    if is_frozen_app() and sys.platform == "darwin":
+        bid = _macos_bundle_id()
+        if bid is not None and bid.endswith(".dev"):
+            return True
+    return False
+
+
+def _macos_bundle_id() -> str | None:
+    try:
+        from Foundation import NSBundle  # type: ignore[import-untyped]
+
+        bid = NSBundle.mainBundle().bundleIdentifier()
+        return str(bid) if bid else None
+    except Exception:
+        return None
 
 
 def _parse_settings_file(path: Path) -> ShellSettings | None:

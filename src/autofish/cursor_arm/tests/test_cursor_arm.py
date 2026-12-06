@@ -167,3 +167,121 @@ def test_watcher_armed_follows_detect(monkeypatch):
         w.stop()
     assert not w.is_running()
     assert w.armed is False
+
+
+class _FakeWinFn:
+    """假的 Win32 函数：记录调用，可按名字定制返回值或抛错。"""
+
+    def __init__(self, dll, name):
+        self._dll = dll
+        self._name = name
+        self.restype = None
+        self.argtypes = None
+
+    def __call__(self, *args):
+        self._dll.calls.append((self._name, args))
+        handler = self._dll.handlers.get(self._name)
+        if handler is None:
+            return 1
+        return handler(*args)
+
+
+class _FakeWinDLL:
+    def __init__(self, handlers, calls, functions):
+        self.handlers = handlers
+        self.calls = calls
+        self._functions = functions
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        fn = _FakeWinFn(self, name)
+        self._functions[name] = fn
+        return fn
+
+
+def _install_fake_win32(monkeypatch, handlers):
+    import ctypes
+
+    from autofish.cursor_arm import grab as grab_mod
+
+    calls: list = []
+    functions: dict = {}
+
+    def fake_windll(name, **_kw):
+        return _FakeWinDLL(handlers, calls, functions)
+
+    monkeypatch.setattr(ctypes, "WinDLL", fake_windll, raising=False)
+    monkeypatch.setattr(grab_mod, "_WIN_API", None)
+    return calls, functions
+
+
+def _win_ok_handlers():
+    import ctypes
+
+    def get_cursor_info(ptr):
+        ptr.contents.hCursor = 1234  # 有光标
+        return 1
+
+    def get_dib(hdc, hbmp, start, lines, buf_ptr, bmi, usage):
+        # BGRA 红色（B=0,G=0,R=255,A=255），整幅 64×64
+        pattern = bytes([0, 0, 255, 255]) * (64 * 64)
+        ctypes.memmove(buf_ptr.value, pattern, len(pattern))
+        return 64
+
+    return {
+        "GetCursorInfo": get_cursor_info,
+        "CreateCompatibleDC": lambda dc: 701,
+        "CreateCompatibleBitmap": lambda dc, w, h: 702,
+        "SelectObject": lambda dc, obj: 703,  # 返回旧对象
+        "GetDC": lambda hwnd: 555,
+        "GetDIBits": get_dib,
+    }
+
+
+def test_grab_windows_returns_rgba_and_releases_all_handles(monkeypatch):
+    from autofish.cursor_arm import grab as grab_mod
+
+    calls, _ = _install_fake_win32(monkeypatch, _win_ok_handlers())
+    out = grab_mod._grab_windows()
+    assert out is not None and out.shape == (64, 64, 4)
+    assert tuple(out[0, 0]) == (255, 0, 0, 255)  # BGRA → RGBA
+    names = [c[0] for c in calls]
+    # 位图与 DC 都被释放，旧对象被选回，且 DC 被归还
+    assert ("DeleteObject", (702,)) in calls
+    assert ("DeleteDC", (701,)) in calls
+    assert ("SelectObject", (701, 703)) in calls
+    assert ("ReleaseDC", (None, 555)) in calls
+    # 不再调用 GetIconInfo：它会白白创建两张位图
+    assert "GetIconInfo" not in names
+
+
+def test_grab_windows_releases_handles_when_drawing_fails(monkeypatch):
+    from autofish.cursor_arm import grab as grab_mod
+
+    handlers = _win_ok_handlers()
+
+    def boom(*_args):
+        raise OSError("draw failed")
+
+    handlers["DrawIconEx"] = boom
+    calls, _ = _install_fake_win32(monkeypatch, handlers)
+    assert grab_mod._grab_windows() is None
+    assert ("DeleteObject", (702,)) in calls
+    assert ("DeleteDC", (701,)) in calls
+    assert ("ReleaseDC", (None, 555)) in calls
+
+
+def test_grab_windows_declares_handle_types(monkeypatch):
+    """回归：句柄函数必须声明指针宽度的 restype，否则 64 位下句柄被截断。"""
+    from ctypes import wintypes
+
+    from autofish.cursor_arm import grab as grab_mod
+
+    _, functions = _install_fake_win32(monkeypatch, _win_ok_handlers())
+    grab_mod._grab_windows()
+    for name in ("GetDC", "CreateCompatibleDC", "CreateCompatibleBitmap", "SelectObject"):
+        assert functions[name].restype is wintypes.HANDLE, name
+    for name in ("DeleteObject", "DeleteDC"):
+        assert functions[name].restype is wintypes.BOOL, name
+    assert functions["SelectObject"].argtypes is not None

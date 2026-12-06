@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 from dataclasses import replace
 from collections import deque
@@ -74,6 +75,7 @@ from common import permissions as perms
 from tools.shell_config import (
     ShellSettings,
     format_cast_count_range,
+    is_dev_shell,
     load_default_shell_settings,
     load_shell_settings,
     sample_cast_batch_count,
@@ -97,6 +99,7 @@ from tools.macos_overlay import (
     restore_window_level,
 )
 from tools.status_hud import StatusHudPanel
+from tools import diag_log
 from tools.shell_log import append_log
 from tools.image_canvas import overlay_hit
 from tools.sound_panel import FirstClickTriggerPanel
@@ -166,6 +169,12 @@ class ArmBridge(QObject):
     frame = Signal(object, bool, str)  # rgb ndarray, armed, shape
 
 
+class PermBridge(QObject):
+    """权限探测线程 → UI 线程；None 表示探测异常。"""
+
+    status = Signal(object)
+
+
 def _hold_word(on: bool | None) -> str:
     if on is None:
         return "—"
@@ -224,8 +233,14 @@ class PreviewApp(QMainWindow):
         self._cast_paused_for_select = False
         self._cast_paused_remaining = 0
         self._bridge = BusBridge()
-        self._bridge.frame.connect(self._on_frame_ui)
-        self._bridge.pos.connect(self._on_pos_ui)
+        # frame/pos 只保留最新一条：UI 忙时不让事件在队列里堆积（否则内存与延迟无界增长）
+        self._latest_lock = threading.Lock()
+        self._latest_frame: FrameEvent | None = None
+        self._latest_pos: PosEvent | None = None
+        self._frame_queued = False
+        self._pos_queued = False
+        self._bridge.frame.connect(self._drain_frame_ui)
+        self._bridge.pos.connect(self._drain_pos_ui)
         self._bridge.intent.connect(self._on_intent_ui)
         self._hotkey_bridge = HotkeyBridge()
         self._hotkey_bridge.start_cast.connect(self._on_cast_hotkey_start)
@@ -242,6 +257,9 @@ class PreviewApp(QMainWindow):
         self._arm_bridge = ArmBridge()
         self._arm_bridge.armed_changed.connect(self._on_cursor_armed_changed)
         self._arm_bridge.frame.connect(self._on_cursor_arm_frame)
+        self._perm_bridge = PermBridge()
+        self._perm_bridge.status.connect(self._apply_permissions)
+        self._perm_busy = False
         self._cursor_arm: CursorArmWatcher | None = None
         self._last_armed: bool | None = None
         self._last_cursor_shape: str | None = None
@@ -276,6 +294,12 @@ class PreviewApp(QMainWindow):
         self._perm_timer.timeout.connect(self._refresh_permissions)
         self._perm_timer.start(2000)
         self._refresh_permissions()
+
+        # 诊断快照（仅冻结运行或 ALBN_DIAG=1 时写入 diag.log）
+        self._diag_timer = QTimer(self)
+        self._diag_timer.timeout.connect(diag_log.write_snapshot)
+        self._diag_timer.start(30_000)
+        diag_log.write_snapshot()
         self._apply_cast_hotkeys_from_settings()
         self._cast_hotkeys.start()
         QTimer.singleShot(0, self._apply_no_minimize)
@@ -303,15 +327,27 @@ class PreviewApp(QMainWindow):
         layout.setSpacing(10)
 
         # 导航：主控 | 自动拉线 | 自动抛竿 | 自动起勾 | 回测 | 更多
+        # 客户端隐藏「回测」；页面仍建在 stack 中，索引不变
+        self._dev_shell = is_dev_shell()
         nav = QHBoxLayout()
         nav.setSpacing(2)
         self._nav_btns: list[QPushButton] = []
         self.stack = QStackedWidget()
+        cast_tip = (
+            "次数 · 快捷键 · 满蓄 · 等待"
+            if self._dev_shell
+            else "次数 · 快捷键 · 满蓄"
+        )
+        sound_tip = (
+            "设备 / 模板 / 阈值 / 第一下"
+            if self._dev_shell
+            else "设备 / 模板 / 阈值"
+        )
         nav_items = (
             ("主控", "日常开关、状态、权限与恢复默认"),
             ("自动拉线", "ROI / 条界 / 策略"),
-            ("自动抛竿", "次数 · 快捷键 · 满蓄 · 等待"),
-            ("自动起勾", "设备 / 模板 / 阈值 / 第一下"),
+            ("自动抛竿", cast_tip),
+            ("自动起勾", sound_tip),
             ("回测", "长录音与命中回测"),
             ("更多", "打包默认"),
         )
@@ -323,6 +359,8 @@ class PreviewApp(QMainWindow):
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, idx=i: self._goto_page(idx))
+            if name == "回测" and not self._dev_shell:
+                btn.setVisible(False)
             nav.addWidget(btn)
             self._nav_btns.append(btn)
         nav.addStretch(1)
@@ -389,6 +427,8 @@ class PreviewApp(QMainWindow):
             btn.blockSignals(True)
             btn.setChecked(i == idx)
             btn.blockSignals(False)
+        # 页面隐藏期间不刷新 MONITOR；切入时补刷一次，避免显示旧帧
+        self._refresh_monitor()
 
     def _on_tick(self) -> None:
         self._refresh_mouse()
@@ -1069,7 +1109,27 @@ class PreviewApp(QMainWindow):
         return f"color:{TEXT_FAINT};"
 
     def _refresh_permissions(self) -> None:
-        st = perms.current_status()
+        """权限探测放后台线程：Windows 上截屏探测要建 mss 会话，不能占 UI 线程。"""
+        if self._perm_busy:
+            return
+        self._perm_busy = True
+        threading.Thread(
+            target=self._probe_permissions_bg, name="perm-probe", daemon=True
+        ).start()
+
+    def _probe_permissions_bg(self) -> None:
+        st = None
+        try:
+            st = perms.current_status()
+        except Exception:  # noqa: BLE001
+            st = None
+        finally:
+            self._perm_bridge.status.emit(st)
+
+    def _apply_permissions(self, st: object) -> None:
+        self._perm_busy = False
+        if st is None:
+            return
         self.lbl_perm_screen.setText(st.screen_label)
         self.lbl_perm_screen.setStyleSheet(self._perm_style(st.screen_ok))
         self.lbl_perm_input.setText(st.input_label)
@@ -1543,10 +1603,37 @@ class PreviewApp(QMainWindow):
         self._cal_log(f"按下间隔 {self.lbl_press_interval.text()}")
 
     def _on_frame_bus(self, event: FrameEvent) -> None:
-        self._bridge.frame.emit(event)
+        # 后台线程调用：只覆盖最新值；未排队时才发一次信号
+        with self._latest_lock:
+            self._latest_frame = event
+            if self._frame_queued:
+                return
+            self._frame_queued = True
+        self._bridge.frame.emit(None)
 
     def _on_pos_bus(self, event: PosEvent) -> None:
-        self._bridge.pos.emit(event)
+        with self._latest_lock:
+            self._latest_pos = event
+            if self._pos_queued:
+                return
+            self._pos_queued = True
+        self._bridge.pos.emit(None)
+
+    def _drain_frame_ui(self, _token: object = None) -> None:
+        with self._latest_lock:
+            event = self._latest_frame
+            self._latest_frame = None
+            self._frame_queued = False
+        if event is not None:
+            self._on_frame_ui(event)
+
+    def _drain_pos_ui(self, _token: object = None) -> None:
+        with self._latest_lock:
+            event = self._latest_pos
+            self._latest_pos = None
+            self._pos_queued = False
+        if event is not None:
+            self._on_pos_ui(event)
 
     def _on_intent_bus(self, event: ActionIntentEvent) -> None:
         self._bridge.intent.emit(event)
@@ -1721,6 +1808,9 @@ class PreviewApp(QMainWindow):
         self._refresh_hud_metrics()
 
     def _refresh_monitor(self) -> None:
+        # 只有「自动拉线」页在屏上才需要 MONITOR 位图；隐藏时跳过（切页时会补刷）
+        if not self.monitor.isVisible():
+            return
         if self.phase == SELECT and self.screen_grab is not None:
             self.monitor.set_rgb(self.screen_grab.rgb)
             self.monitor.set_selecting(True)
@@ -1899,6 +1989,10 @@ class PreviewApp(QMainWindow):
         if prev is None or bar is None or bar.isHidden():
             return
         color = SUCCESS if armed else BORDER
+        # 每 50ms 刷一次；颜色没变就不再 setStyleSheet（会触发整控件重新 polish）
+        if getattr(self, "_arm_border_color", None) == color:
+            return
+        self._arm_border_color = color
         prev.setStyleSheet(
             f"background:{BORDER}; border:2px solid {color}; border-radius:4px;"
         )
@@ -1908,6 +2002,11 @@ class PreviewApp(QMainWindow):
             return
         prev = getattr(self, "lbl_arm_preview", None)
         if prev is None:
+            return
+        shape = str(shape or "other")
+        if not prev.isVisible():
+            # 主控不可见（自动拉线/起钩等页或精简 HUD）：不做位图转换，只记外形
+            self._last_cursor_shape = shape
             return
         arr = np.asarray(rgb)
         if arr.ndim != 3 or arr.shape[2] < 3:
@@ -1927,7 +2026,6 @@ class PreviewApp(QMainWindow):
             Qt.TransformationMode.SmoothTransformation,
         )
         prev.setPixmap(pix)
-        shape = str(shape or "other")
         if getattr(self, "_last_cursor_shape", None) != shape:
             self._last_cursor_shape = shape
         self._refresh_arm_public()
@@ -2074,6 +2172,11 @@ class PreviewApp(QMainWindow):
         return True
 
     def _paint_mouse_metric(self, lbl: QLabel, text: str, color: str) -> None:
+        # 每 50ms 调用；没变化就不重设样式表
+        key = (text, color)
+        if lbl.property("paintKey") == str(key):
+            return
+        lbl.setProperty("paintKey", str(key))
         lbl.setText(text)
         lbl.setStyleSheet(f"font-size:15px; font-weight:700; color:{color};")
 
@@ -2393,6 +2496,7 @@ class PreviewApp(QMainWindow):
         self._cast_log(f"满蓄秒数 {float(value):.2f}s")
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._diag_timer.stop()
         self._cast_hotkeys.stop()
         self._cast_right_click.stop()
         self._stop_cursor_arm()
@@ -2435,6 +2539,7 @@ def launch_ui(*, roi_path: Path | None = None) -> int:
     """唯一 UI 启动：QApp + Fusion + 门禁 + 主窗。"""
     from PySide6.QtWidgets import QStyleFactory
 
+    diag_log.install()
     app = QApplication.instance() or QApplication(sys.argv)
     fusion = QStyleFactory.create("Fusion")
     if fusion is not None:
