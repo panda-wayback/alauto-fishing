@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.dual_range_axis import SingleRangeBar
+from tools.shell_config import is_dev_shell
 from tools.shell_log import PageLogPopup
 from tools.shell_theme import TEXT_MUTED
 
@@ -128,6 +129,9 @@ def build_cast_page(host: "PreviewApp") -> QWidget:
     )
     host.bar_cast_wait.rangeChanged.connect(host._on_cast_wait_changed)
     wait_l.addWidget(host.bar_cast_wait)
+    # 客户端隐藏；控件仍建好，便于恢复默认 / 落盘与测试读写
+    wait.setVisible(is_dev_shell())
+    host._grp_cast_wait = wait
     lay.addWidget(wait)
     lay.addStretch(1)
 

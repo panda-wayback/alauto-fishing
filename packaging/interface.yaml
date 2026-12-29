@@ -8,7 +8,7 @@ input:
       ALBN_BUILD_SUFFIX（缺省 GITHUB_RUN_ID，再缺省本地 UTC 时间 yyyymmdd-HHMMSS）、
       ALBN_APP_NAME（缺省 albn-autofish.app）、ALBN_BUNDLE_ID（缺省 com.albn.autofish）、
       ALBN_DISPLAY_NAME（缺省 Albn Autofish）、ALBN_EXPIRE_DAYS（同 write_expire.py）
-    desc: 仅 macOS；安装 requirements.txt + PyInstaller 6.x，写包到期文件后打调试壳 .app（入口 run_preview_ui.py）
+    desc: 仅 macOS；安装 requirements.txt + PyInstaller 6.x，写包到期文件后打调试壳 .app（入口 run_preview_ui.py）。make build-macos-dev 用 Bundle ID com.albn.autofish.dev，运行时按开发壳显示回测与精细时序调参；正式包为客户端壳
   - name: bash packaging/build_windows.sh / packaging/build_windows.ps1（make build-windows）
     type: >-
       CLI 无参数；环境变量：PYTHON、ALBN_BUILD_SUFFIX（缺省规则同 macOS）、ALBN_EXPIRE_DAYS；

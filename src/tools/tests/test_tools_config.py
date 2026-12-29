@@ -232,6 +232,44 @@ def test_save_bundled_refused_when_frozen(dirs, monkeypatch, tmp_path):
     assert not (assets / "shell_settings.json").exists()
 
 
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        ("dev", True),
+        ("0", False),
+        ("false", False),
+        ("client", False),
+    ],
+)
+def test_is_dev_shell_env(monkeypatch, env, expected):
+    monkeypatch.setenv("ALBN_DEV_SHELL", env)
+    monkeypatch.setattr(shell_config, "is_frozen_app", lambda: False)
+    assert shell_config.is_dev_shell() is expected
+
+
+def test_is_dev_shell_default_client(monkeypatch):
+    monkeypatch.delenv("ALBN_DEV_SHELL", raising=False)
+    monkeypatch.setattr(shell_config, "is_frozen_app", lambda: False)
+    assert shell_config.is_dev_shell() is False
+
+
+def test_is_dev_shell_frozen_macos_dev_bundle(monkeypatch):
+    monkeypatch.delenv("ALBN_DEV_SHELL", raising=False)
+    monkeypatch.setattr(shell_config, "is_frozen_app", lambda: True)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        shell_config, "_macos_bundle_id", lambda: "com.albn.autofish.dev"
+    )
+    assert shell_config.is_dev_shell() is True
+    monkeypatch.setattr(
+        shell_config, "_macos_bundle_id", lambda: "com.albn.autofish"
+    )
+    assert shell_config.is_dev_shell() is False
+
+
 def test_theme_qss_contains_palette_and_applies():
     from PySide6.QtWidgets import QApplication, QWidget
 

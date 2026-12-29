@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 
 
@@ -266,12 +267,29 @@ def _windows_is_admin() -> bool:
         return False
 
 
+_probe_lock = threading.Lock()
+_probe_sct = None  # 复用的 mss 会话；每次探测新建会反复申请 GDI 对象
+
+
+def _drop_probe_session() -> None:
+    """丢弃并关闭复用的 mss 会话；下次探测会重建。"""
+    global _probe_sct
+    sct, _probe_sct = _probe_sct, None
+    if sct is None:
+        return
+    try:
+        sct.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _reset_probe_sticky_for_tests() -> None:
     """测试用：清探测迟滞状态。"""
     global _probe_fail_streak, _probe_sticky_ok, _probe_ever_ok
     _probe_fail_streak = 0
     _probe_sticky_ok = False
     _probe_ever_ok = False
+    _drop_probe_session()
 
 
 def _set_probe_sticky(ok: bool) -> None:
@@ -294,11 +312,41 @@ def _probe_screen_grab() -> bool:
 
 
 def _probe_screen_grab_raw() -> bool:
-    """在主屏内截一小块。虚拟桌面左上角可能落在显示器之间的空隙，不能用来判断。"""
+    """在主屏内截一小块。虚拟桌面左上角可能落在显示器之间的空隙，不能用来判断。
+
+    复用同一个 mss 会话（带锁）；出错时丢弃会话，单次探测内最多试两次。
+    """
+    global _probe_sct
     try:
         import mss
     except Exception:
         return False
+    with _probe_lock:
+        for _ in range(2):
+            try:
+                if _probe_sct is None:
+                    _probe_sct = mss.mss()
+                sct = _probe_sct
+                mons = list(sct.monitors)
+                mon = mons[1] if len(mons) > 1 else mons[0]
+                width = min(16, int(mon["width"]))
+                height = min(16, int(mon["height"]))
+                if width <= 0 or height <= 0:
+                    continue
+                shot = sct.grab(
+                    {
+                        "left": int(mon["left"]),
+                        "top": int(mon["top"]),
+                        "width": width,
+                        "height": height,
+                    }
+                )
+                if shot is not None and int(shot.width) > 0:
+                    return True
+            except Exception:
+                _drop_probe_session()
+                continue
+    return False
     for _ in range(2):
         try:
             with mss.mss() as sct:

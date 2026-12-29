@@ -22,7 +22,7 @@ VERSION ?=
 DAYS ?= 30
 COUNT ?= 1
 
-.PHONY: help install install-dev test sim preview cast-calib algo \
+.PHONY: help install install-dev test sim preview preview-dev cast-calib algo \
 	license-ui gen-license clear-license \
 	build-macos build-macos-dev build-license-macos build-windows \
 	open-app open-app-dev open-license-app \
@@ -36,7 +36,8 @@ help:
 	@echo "  make install-dev     安装 requirements-dev.txt（含 pytest）"
 	@echo "  make test            运行全部 Module 测试（M=src/sim 只跑一个 Module）"
 	@echo "  make sim             启动模拟器 (main.py)"
-	@echo "  make preview         启动真机预览壳 (--ui)"
+	@echo "  make preview         启动客户端壳（隐藏回测 / 开钓第一下 / 抛后等待）"
+	@echo "  make preview-dev     启动开发壳（完整配置与回测）"
 	@echo "  make cast-calib      启动抛杆透视贴地环标定小程序（比例数据，换屏自适应）"
 	@echo "  make algo            无头跑策略 (tier=4 episodes=50)"
 	@echo ""
@@ -48,8 +49,8 @@ help:
 	@echo "  make open-license-app     打开刚打的密钥生成器 .app"
 	@echo ""
 	@echo "打包"
-	@echo "  make build-macos     打正式 .app（带唯一后缀）"
-	@echo "  make build-macos-dev 打开发 .app（独立 Bundle + 唯一后缀）"
+	@echo "  make build-macos     打正式 .app（客户端壳，带唯一后缀）"
+	@echo "  make build-macos-dev 打开发 .app（开发壳 + 独立 Bundle + 唯一后缀）"
 	@echo "  make build-windows   打 Windows 包（须在 Windows 上）"
 	@echo "  make open-app / open-app-dev"
 	@echo "  make reset-perms     清除 macOS 屏幕录制/辅助功能 TCC 记录"
@@ -81,6 +82,9 @@ sim:
 preview:
 	$(PY) -m tools.preview_app
 
+preview-dev:
+	ALBN_DEV_SHELL=1 $(PY) -m tools.preview_app
+
 cast-calib:
 	$(PY) -m tools.cast_calibration_app
 
@@ -99,7 +103,7 @@ clear-license:
 build-macos:
 	bash $(ROOT)/packaging/build_macos.sh
 
-# 本地反复测包：独立名字 + Bundle ID，避免和正式包/旧包抢 TCC
+# 本地反复测包：独立名字 + Bundle ID，避免和正式包/旧包抢 TCC；运行时按 .dev Bundle ID 开开发壳
 build-macos-dev:
 	ALBN_BUNDLE_ID=com.albn.autofish.dev \
 	ALBN_APP_NAME=albn-autofish-dev.app \
